@@ -146,6 +146,28 @@ impl Screen {
         self.grid_mut().clear_scrollback();
     }
 
+    /// Clears every cell of the alternate screen grid to a default blank
+    /// cell, leaving every in-bounds cursor position, the scroll margins,
+    /// terminal modes, and the active SGR attributes untouched. An
+    /// out-of-bounds pending-wrap sentinel (`pos.col == cols` with
+    /// DECAWM on) is clamped to the last column, symmetrically with the
+    /// DECAWM-off margin latch, so the next character written after the
+    /// clear lands on the cleared row instead of wrapping off it.
+    ///
+    /// This is the direct, parser-free cell reset an embedder needs when
+    /// a width change strands stale alternate-screen cells: feeding
+    /// synthetic erase bytes through the parser instead would corrupt
+    /// any escape or UTF-8 sequence the byte stream is currently in the
+    /// middle of, and an `ED 2` erase would fill the grid with the
+    /// active background color (Background Color Erase) rather than
+    /// default blank cells. Does nothing when the alternate screen is
+    /// not active.
+    pub fn clear_alternate_grid(&mut self) {
+        if self.mode(MODE_ALTERNATE_SCREEN) {
+            self.alternate_grid.clear_cells();
+        }
+    }
+
     /// Returns the current position in the scrollback.
     ///
     /// This position indicates the offset from the top of the screen, and is
@@ -1536,6 +1558,169 @@ mod tests {
                 .cell(row, col)
                 .is_none_or(|c| c.contents().is_empty())
         })
+    }
+
+    /// `clear_alternate_grid` resets every alternate-screen cell to a
+    /// default blank cell (no Background Color Erase flood from the
+    /// active pen), preserves the cursor position and the active SGR
+    /// attributes, and leaves the main grid untouched.
+    #[test]
+    fn clear_alternate_grid_resets_cells_to_default() {
+        let mut parser = Parser::new(3, 5, 0);
+        // Main-screen content that must survive an alternate clear.
+        parser.process(b"MN");
+        parser.process(b"\x1b[?1049h\x1b[41m\x1b[1;5H#\x1b[2;1HX");
+        assert!(parser.screen().alternate_screen());
+        let before = parser.screen().cell(0, 4).expect("styled cell");
+        assert_eq!(before.contents(), "#");
+        assert_ne!(
+            before.bgcolor(),
+            crate::Color::Default,
+            "precondition: styled cell carries the active red background"
+        );
+        let cursor_before = parser.screen().cursor_position();
+
+        parser.screen_mut().clear_alternate_grid();
+
+        let screen = parser.screen();
+        assert_eq!(
+            screen.cursor_position(),
+            cursor_before,
+            "clearing cells must not move the cursor"
+        );
+        assert_eq!(
+            screen.bgcolor(),
+            crate::Color::Idx(1),
+            "the active pen survives the cell reset"
+        );
+        for row in 0..3 {
+            for col in 0..5 {
+                let cell = screen.cell(row, col).expect("cell");
+                assert_eq!(
+                    cell.contents(),
+                    "",
+                    "cell ({row},{col}) content cleared"
+                );
+                assert_eq!(
+                    cell.fgcolor(),
+                    crate::Color::Default,
+                    "cell ({row},{col}) foreground reset"
+                );
+                assert_eq!(
+                    cell.bgcolor(),
+                    crate::Color::Default,
+                    "cell ({row},{col}) background reset (no BCE flood)"
+                );
+            }
+        }
+
+        // Main grid content is untouched by the alternate clear.
+        parser.process(b"\x1b[?1049l");
+        assert_eq!(
+            parser.screen().cell(0, 0).expect("main cell").contents(),
+            "M"
+        );
+        assert_eq!(
+            parser.screen().cell(0, 1).expect("main cell").contents(),
+            "N"
+        );
+    }
+
+    /// `clear_alternate_grid` on the main screen is a no-op.
+    #[test]
+    fn clear_alternate_grid_is_noop_on_main_screen() {
+        let mut parser = Parser::new(2, 4, 0);
+        parser.process(b"AB");
+        parser.screen_mut().clear_alternate_grid();
+        assert_eq!(parser.screen().cell(0, 0).expect("cell").contents(), "A");
+        assert_eq!(parser.screen().cell(0, 1).expect("cell").contents(), "B");
+    }
+
+    /// With DECAWM on, filling the final column latches pending wrap
+    /// (`pos.col == cols`). `clear_alternate_grid` must clamp that
+    /// out-of-bounds sentinel back to the last column, symmetrically
+    /// with the DECAWM-off `clamped_at_margin` latch it already clears:
+    /// otherwise the next printable character wraps onto row 1 and
+    /// marks the blanked row as soft-wrapped.
+    #[test]
+    fn clear_alternate_grid_resets_pending_wrap() {
+        let mut parser = Parser::new(3, 5, 0);
+        parser.process(b"\x1b[?1049hABCDE");
+        assert_eq!(
+            parser.screen().cursor_position(),
+            (0, 5),
+            "precondition: pending wrap latched past the final column"
+        );
+
+        parser.screen_mut().clear_alternate_grid();
+
+        assert_eq!(
+            parser.screen().cursor_position(),
+            (0, 4),
+            "pending-wrap sentinel must clamp to the last column"
+        );
+        parser.process(b"Z");
+        assert_eq!(parser.screen().cell(0, 4).expect("cell").contents(), "Z");
+        assert!(
+            row_is_empty(parser.screen(), 1, 5),
+            "the character after a clear must not wrap onto row 1"
+        );
+    }
+
+    #[derive(Default)]
+    struct TitleRecorder {
+        title: String,
+    }
+
+    impl crate::Callbacks for TitleRecorder {
+        fn set_window_title(&mut self, _: &mut Screen, title: &[u8]) {
+            self.title = String::from_utf8_lossy(title).into_owned();
+        }
+    }
+
+    /// `clear_alternate_grid` operates on grid cells only, never through
+    /// the VTE parser, so a clear issued mid-sequence must leave an
+    /// in-flight OSC sequence and a split multi-byte UTF-8 codepoint
+    /// completely undisturbed: both halves still complete as if the
+    /// clear had never happened, and no fragment leaks onto the screen.
+    #[test]
+    fn clear_alternate_grid_preserves_split_osc_and_utf8() {
+        let mut parser =
+            Parser::new_with_callbacks(3, 5, 0, TitleRecorder::default());
+        parser.process(b"\x1b[?1049hX\x1b]0;part-");
+        assert!(parser.screen().alternate_screen());
+        assert_eq!(parser.screen().cell(0, 0).expect("cell").contents(), "X");
+
+        parser.screen_mut().clear_alternate_grid();
+        assert!(
+            row_is_empty(parser.screen(), 0, 5),
+            "the clear ran mid-OSC and blanked the grid"
+        );
+
+        // Second OSC half terminates the sequence cleanly; the next two
+        // bytes open the 3-byte UTF-8 encoding of U+2588.
+        parser.process(b"title\x07\xe2\x96");
+        assert_eq!(parser.callbacks().title, "part-title");
+
+        parser.screen_mut().clear_alternate_grid();
+
+        parser.process(b"\x88");
+        // The cursor sits at (0, 1): `X` advanced it there and the clears
+        // preserved it, so the completed codepoint prints at (0, 1).
+        assert_eq!(
+            parser.screen().cell(0, 1).expect("cell").contents(),
+            "█",
+            "split UTF-8 codepoint must complete across the clear"
+        );
+        assert_eq!(
+            parser.screen().cell(0, 0).expect("cell").contents(),
+            "",
+            "no fragment of the split sequences may leak as text"
+        );
+        assert!(
+            row_is_empty(parser.screen(), 1, 5),
+            "no fragment of the split sequences may leak onto row 1"
+        );
     }
 
     /// DECAWM off: writing across the right margin must NOT wrap. The cursor

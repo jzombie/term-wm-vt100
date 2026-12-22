@@ -71,6 +71,30 @@ impl Grid {
         self.saved_origin_mode = false;
     }
 
+    /// Resets every drawing cell to a default blank cell without touching
+    /// the saved cursor, scroll margins, or origin mode. Every in-bounds
+    /// cursor position is preserved; the single exception is the
+    /// out-of-bounds pending-wrap sentinel (`pos.col == size.cols` with
+    /// DECAWM on), which is clamped back to the last column: leaving it
+    /// latched over a blanked grid would make the next printable
+    /// character wrap onto the following row and mark the blank row as
+    /// soft-wrapped. Clearing the sentinel symmetrically with
+    /// `clamped_at_margin` (the DECAWM-off margin latch) means neither
+    /// wrap policy retains a stale latch over the cleared cells.
+    /// This is the cell-only half of `clear`: embedders that need a blank
+    /// grid mid-stream (for example a resize handler clearing stale
+    /// alternate-screen cells) must not disturb the remaining grid state,
+    /// and must not have to feed synthetic escape bytes through the
+    /// parser, whose escape state may be mid-sequence across chunk
+    /// boundaries.
+    pub(crate) fn clear_cells(&mut self) {
+        self.clamped_at_margin = false;
+        self.pos.col = self.pos.col.min(self.size.cols.saturating_sub(1));
+        for row in self.drawing_rows_mut() {
+            row.clear(crate::attrs::Attrs::default());
+        }
+    }
+
     pub fn size(&self) -> Size {
         self.size
     }
