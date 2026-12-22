@@ -28,11 +28,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-
-        # TODO: re-add macos-latest once GitHub assigns macOS runners reliably
-        # again (queue starvation observed 2026-12-22). See issue #28.
-        # os: [ubuntu-latest, macos-latest, windows-latest]
-        os: [ubuntu-latest, windows-latest]
+        os: [ubuntu-latest, macos-latest, windows-latest]
         include:
           - name: "All Features"
             flags: "--all-features"
