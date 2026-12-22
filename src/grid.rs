@@ -13,6 +13,15 @@ pub struct Grid {
     scrollback: std::collections::VecDeque<crate::row::Row>,
     scrollback_len: usize,
     scrollback_offset: usize,
+    /// True only when the last graphic character written with DECAWM off
+    /// was clamped at the right margin: the cursor then sits *on* the
+    /// last written cell (`pos.col == cols - 1`) rather than one past it,
+    /// so a following zero-width character must attach to the cell at
+    /// the cursor. Lives on `Grid` (per buffer, so the alternate screen
+    /// has independent state) and is reset by every cursor-mutating
+    /// primitive; it is set exclusively via `set_clamped_at_margin`
+    /// after a DECAWM-off write advance or a DECAWM-off clamp.
+    clamped_at_margin: bool,
 }
 
 impl Grid {
@@ -29,11 +38,13 @@ impl Grid {
             scrollback: std::collections::VecDeque::new(),
             scrollback_len,
             scrollback_offset: 0,
+            clamped_at_margin: false,
         }
     }
 
     pub fn allocate_rows(&mut self) {
         if self.rows.is_empty() {
+            self.clamped_at_margin = false;
             self.rows.extend(
                 std::iter::repeat_with(|| {
                     crate::row::Row::new(self.size.cols)
@@ -48,6 +59,7 @@ impl Grid {
     }
 
     pub fn clear(&mut self) {
+        self.clamped_at_margin = false;
         self.pos = Pos::default();
         self.saved_pos = Pos::default();
         for row in self.drawing_rows_mut() {
@@ -69,6 +81,7 @@ impl Grid {
     /// truncate/pad behavior is used for the alternate screen grid (which is
     /// laid out by absolute cursor addressing and repainted on SIGWINCH).
     pub fn set_size(&mut self, size: Size, reflow: bool) {
+        self.clamped_at_margin = false;
         if reflow && size.cols != self.size.cols {
             self.reflow(size);
             return;
@@ -567,7 +580,22 @@ impl Grid {
         self.pos
     }
 
+    pub(crate) fn clamped_at_margin(&self) -> bool {
+        self.clamped_at_margin
+    }
+
+    /// Sets the clamped-at-margin marker. Intended callers are the
+    /// DECAWM-off write advance in `Screen::text` and the DECAWM-off
+    /// clamp in `Screen::decrst`, both invoked *after* the cursor
+    /// primitives (which reset the marker) have run. Every other
+    /// cursor/content mutation clears it, so it cannot go stale across
+    /// cursor movement, resets, resizes, or buffer switches.
+    pub(crate) fn set_clamped_at_margin(&mut self, clamped: bool) {
+        self.clamped_at_margin = clamped;
+    }
+
     pub fn set_pos(&mut self, mut pos: Pos) {
+        self.clamped_at_margin = false;
         if self.origin_mode {
             pos.row = pos.row.saturating_add(self.scroll_top);
         }
@@ -583,6 +611,7 @@ impl Grid {
     }
 
     pub fn restore_cursor(&mut self) {
+        self.clamped_at_margin = false;
         self.pos = self.saved_pos;
         self.origin_mode = self.saved_origin_mode;
     }
@@ -661,6 +690,11 @@ impl Grid {
 
     pub fn set_scrollback(&mut self, rows: usize) {
         self.scrollback_offset = rows.min(self.scrollback.len());
+    }
+
+    pub fn clear_scrollback(&mut self) {
+        self.scrollback.clear();
+        self.scrollback_offset = 0;
     }
 
     pub fn write_contents(&self, contents: &mut String) {
@@ -917,12 +951,14 @@ impl Grid {
     }
 
     pub fn erase_all(&mut self, attrs: crate::attrs::Attrs) {
+        self.clamped_at_margin = false;
         for row in self.drawing_rows_mut() {
             row.clear(attrs);
         }
     }
 
     pub fn erase_all_forward(&mut self, attrs: crate::attrs::Attrs) {
+        self.clamped_at_margin = false;
         let pos = self.pos;
         for row in self.drawing_rows_mut().skip(usize::from(pos.row) + 1) {
             row.clear(attrs);
@@ -932,6 +968,7 @@ impl Grid {
     }
 
     pub fn erase_all_backward(&mut self, attrs: crate::attrs::Attrs) {
+        self.clamped_at_margin = false;
         let pos = self.pos;
         for row in self.drawing_rows_mut().take(usize::from(pos.row)) {
             row.clear(attrs);
@@ -941,10 +978,12 @@ impl Grid {
     }
 
     pub fn erase_row(&mut self, attrs: crate::attrs::Attrs) {
+        self.clamped_at_margin = false;
         self.current_row_mut().clear(attrs);
     }
 
     pub fn erase_row_forward(&mut self, attrs: crate::attrs::Attrs) {
+        self.clamped_at_margin = false;
         let size = self.size;
         let pos = self.pos;
         let row = self.current_row_mut();
@@ -954,6 +993,7 @@ impl Grid {
     }
 
     pub fn erase_row_backward(&mut self, attrs: crate::attrs::Attrs) {
+        self.clamped_at_margin = false;
         let size = self.size;
         let pos = self.pos;
         let row = self.current_row_mut();
@@ -963,6 +1003,7 @@ impl Grid {
     }
 
     pub fn insert_cells(&mut self, count: u16) {
+        self.clamped_at_margin = false;
         let size = self.size;
         let pos = self.pos;
         let wide = pos.col < size.cols
@@ -987,6 +1028,7 @@ impl Grid {
     }
 
     pub fn delete_cells(&mut self, count: u16) {
+        self.clamped_at_margin = false;
         let size = self.size;
         let pos = self.pos;
         let row = self.current_row_mut();
@@ -997,6 +1039,7 @@ impl Grid {
     }
 
     pub fn erase_cells(&mut self, count: u16, attrs: crate::attrs::Attrs) {
+        self.clamped_at_margin = false;
         let size = self.size;
         let pos = self.pos;
         let row = self.current_row_mut();
@@ -1006,6 +1049,7 @@ impl Grid {
     }
 
     pub fn insert_lines(&mut self, count: u16) {
+        self.clamped_at_margin = false;
         for _ in 0..count {
             self.rows.remove(usize::from(self.scroll_bottom));
             self.rows.insert(usize::from(self.pos.row), self.new_row());
@@ -1015,6 +1059,7 @@ impl Grid {
     }
 
     pub fn delete_lines(&mut self, count: u16) {
+        self.clamped_at_margin = false;
         for _ in 0..(count.min(self.size.rows - self.pos.row)) {
             self.rows
                 .insert(usize::from(self.scroll_bottom) + 1, self.new_row());
@@ -1023,11 +1068,19 @@ impl Grid {
     }
 
     pub fn scroll_up(&mut self, count: u16) {
+        self.clamped_at_margin = false;
         for _ in 0..(count.min(self.size.rows - self.scroll_top)) {
             self.rows
                 .insert(usize::from(self.scroll_bottom) + 1, self.new_row());
             let removed = self.rows.remove(usize::from(self.scroll_top));
-            if self.scrollback_len > 0 && !self.scroll_region_active() {
+            // A scrolled-off row belongs in the scrollback only when it leaves the top of the
+            // screen, i.e. when the scroll region starts at the screen top (scroll_top == 0).
+            // Upstream used `!scroll_region_active()`, which dropped the row whenever ANY scroll
+            // region was set. That broke inline TUIs (e.g. codex) that insert finalized history
+            // via `SetScrollRegion(1..viewport_top)` + `\r\n` / reverse-index — they never built
+            // any scrollback. With `scroll_top == 0`, full-screen scrolling is unchanged and we
+            // save only when the region includes the screen top (matching xterm).
+            if self.scrollback_len > 0 && self.scroll_top == 0 {
                 self.scrollback.push_back(removed);
                 while self.scrollback.len() > self.scrollback_len {
                     self.scrollback.pop_front();
@@ -1041,6 +1094,7 @@ impl Grid {
     }
 
     pub fn scroll_down(&mut self, count: u16) {
+        self.clamped_at_margin = false;
         for _ in 0..count {
             self.rows.remove(usize::from(self.scroll_bottom));
             self.rows
@@ -1051,6 +1105,7 @@ impl Grid {
     }
 
     pub fn set_scroll_region(&mut self, top: u16, bottom: u16) {
+        self.clamped_at_margin = false;
         let bottom = bottom.min(self.size().rows - 1);
         if top < bottom {
             self.scroll_top = top;
@@ -1067,22 +1122,21 @@ impl Grid {
         self.pos.row >= self.scroll_top && self.pos.row <= self.scroll_bottom
     }
 
-    fn scroll_region_active(&self) -> bool {
-        self.scroll_top != 0 || self.scroll_bottom != self.size.rows - 1
-    }
-
     pub fn set_origin_mode(&mut self, mode: bool) {
+        self.clamped_at_margin = false;
         self.origin_mode = mode;
         self.set_pos(Pos { row: 0, col: 0 });
     }
 
     pub fn row_inc_clamp(&mut self, count: u16) {
+        self.clamped_at_margin = false;
         let in_scroll_region = self.in_scroll_region();
         self.pos.row = self.pos.row.saturating_add(count);
         self.row_clamp_bottom(in_scroll_region);
     }
 
     pub fn row_inc_scroll(&mut self, count: u16) -> u16 {
+        self.clamped_at_margin = false;
         let in_scroll_region = self.in_scroll_region();
         self.pos.row = self.pos.row.saturating_add(count);
         let lines = self.row_clamp_bottom(in_scroll_region);
@@ -1095,12 +1149,14 @@ impl Grid {
     }
 
     pub fn row_dec_clamp(&mut self, count: u16) {
+        self.clamped_at_margin = false;
         let in_scroll_region = self.in_scroll_region();
         self.pos.row = self.pos.row.saturating_sub(count);
         self.row_clamp_top(in_scroll_region);
     }
 
     pub fn row_dec_scroll(&mut self, count: u16) {
+        self.clamped_at_margin = false;
         let in_scroll_region = self.in_scroll_region();
         // need to account for clamping by both row_clamp_top and by
         // saturating_sub
@@ -1111,48 +1167,75 @@ impl Grid {
     }
 
     pub fn row_set(&mut self, i: u16) {
+        self.clamped_at_margin = false;
         self.pos.row = i;
         self.row_clamp();
     }
 
     pub fn col_inc(&mut self, count: u16) {
+        self.clamped_at_margin = false;
         self.pos.col = self.pos.col.saturating_add(count);
     }
 
     pub fn col_inc_clamp(&mut self, count: u16) {
+        self.clamped_at_margin = false;
         self.pos.col = self.pos.col.saturating_add(count);
         self.col_clamp();
     }
 
     pub fn col_dec(&mut self, count: u16) {
+        self.clamped_at_margin = false;
         self.pos.col = self.pos.col.saturating_sub(count);
     }
 
     pub fn col_tab(&mut self) {
+        self.clamped_at_margin = false;
         self.pos.col -= self.pos.col % 8;
         self.pos.col += 8;
         self.col_clamp();
     }
 
     pub fn col_set(&mut self, i: u16) {
+        self.clamped_at_margin = false;
         self.pos.col = i;
         self.col_clamp();
     }
 
+    /// Wraps the cursor to column 0 of the next row if it has reached the
+    /// end of the row.
+    ///
+    /// Callers must capture any cell contents they need *before* calling
+    /// this: when the wrap scrolls at the bottom of the screen (or scroll
+    /// region), rows shift up and the scrolled-off top rows are evicted
+    /// into the scrollback or dropped, so pre-call row coordinates do not
+    /// remain valid afterwards.
     pub fn col_wrap(&mut self, width: u16, wrap: bool) {
-        if self.pos.col > self.size.cols - width {
-            let mut prev_pos = self.pos;
-            self.pos.col = 0;
-            let scrolled = self.row_inc_scroll(1);
-            prev_pos.row -= scrolled;
-            let new_pos = self.pos;
-            self.drawing_row_mut(prev_pos.row)
-                // we assume self.pos.row is always valid, and so prev_pos.row
-                // must be valid because it is always less than or equal to
-                // self.pos.row
-                .unwrap()
-                .wrap(wrap && prev_pos.row + 1 == new_pos.row);
+        self.clamped_at_margin = false;
+        if self.pos.col <= self.size.cols - width {
+            // we haven't reached the end of the row yet
+            return;
         }
+
+        let mut prev_pos = self.pos;
+        self.pos.col = 0;
+        let scrolled = self.row_inc_scroll(1);
+        if prev_pos.row == 0 && scrolled > 0 {
+            // we're trying to scroll but we're already at the top of the
+            // grid - this can happen when the grid height is set to 1. in
+            // this case, we want to do the scrolling (via row_inc_scroll)
+            // but don't want to set the wrap state (since it never makes
+            // sense on a 1-height grid).
+            return;
+        }
+
+        prev_pos.row -= scrolled;
+        let new_pos = self.pos;
+        self.drawing_row_mut(prev_pos.row)
+            // we assume self.pos.row is always valid, and so prev_pos.row
+            // must be valid because it is always less than or equal to
+            // self.pos.row
+            .unwrap()
+            .wrap(wrap && prev_pos.row + 1 == new_pos.row);
     }
 
     fn row_clamp_top(&mut self, limit_to_scroll_region: bool) -> u16 {
@@ -1187,6 +1270,7 @@ impl Grid {
     }
 
     pub(crate) fn col_clamp(&mut self) {
+        self.clamped_at_margin = false;
         if self.pos.col > self.size.cols - 1 {
             self.pos.col = self.size.cols - 1;
         }

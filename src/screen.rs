@@ -112,6 +112,16 @@ impl Screen {
         (size.rows, size.cols)
     }
 
+    /// Returns the configured maximum number of lines the scrollback can
+    /// hold (its capacity), as passed to [`Parser::new`](crate::Parser::new).
+    /// This is *not* the number of lines currently stored in the
+    /// scrollback; use [`scrollback`](Self::scrollback) together with
+    /// `set_scrollback` for the current viewport offset into it.
+    #[must_use]
+    pub fn scrollback_len(&self) -> usize {
+        self.grid().scrollback_len()
+    }
+
     /// Scrolls to the given position in the scrollback.
     ///
     /// This position indicates the offset from the top of the screen, and
@@ -124,6 +134,16 @@ impl Screen {
     /// The value given will be clamped to the actual size of the scrollback.
     pub fn set_scrollback(&mut self, rows: usize) {
         self.grid_mut().set_scrollback(rows);
+    }
+
+    /// Clears the scrollback history for the active screen and returns the
+    /// scrollback position to the live viewport.
+    ///
+    /// This does not erase the visible screen contents or reset terminal
+    /// modes. To model a terminal action that clears both the visible display
+    /// and scrollback history, process both `CSI 2 J` and `CSI 3 J`.
+    pub fn clear_scrollback(&mut self) {
+        self.grid_mut().clear_scrollback();
     }
 
     /// Returns the current position in the scrollback.
@@ -731,270 +751,303 @@ impl Screen {
             // don't even try to draw control characters
             return;
         }
-        let width = width
-            .unwrap_or(1)
-            .try_into()
-            // width() can only return 0, 1, or 2
+        let width = u16::try_from(width.unwrap_or(1))
+            // char::width() can only return 0, 1, 2, or 3
             .unwrap();
+        // TODO: this is invalid for U+17D8 which has a width of 3 for some
+        // reason, but adding triple width characters is going to be a
+        // massive pain just for this one character
+        let width = width.min(2);
 
-        if !self.mode(MODE_AUTOWRAP) {
-            // A wide character needs `width` contiguous cells. With autowrap
-            // disabled there is no wrapping to fall back on, so clamp the start
-            // column to the right margin to keep the continuation cell write
-            // (and the cursor) strictly inside the row.
-            if size.cols < width {
-                return;
-            }
-            if pos.col > size.cols - width {
-                self.grid_mut().col_set(size.cols - width);
-            }
+        // if the character is wider than the screen, we can't draw it, so
+        // just ignore it
+        if width > size.cols {
+            return;
         }
 
-        if self.mode(MODE_AUTOWRAP) {
+        // base_pos will always be set to a valid cell, so
+        // .drawing_cell(base_pos).unwrap() will always be valid
+        let mut base_pos;
+        let cell_was_wide;
+
+        if width > 0 {
             // it doesn't make any sense to wrap if the last column in a row
-            // didn't already have contents. don't try to handle the case where a
-            // character wraps because there was only one column left in the
-            // previous row - literally everything handles this case differently,
-            // and this is tmux behavior (and also the simplest). i'm open to
-            // reconsidering this behavior, but only with a really good reason
-            // (xterm handles this by introducing the concept of triple width
-            // cells, which i really don't want to do).
-            let mut wrap = false;
-            if pos.col > size.cols - width {
-                let last_cell = self
-                    .grid()
-                    .drawing_cell(crate::grid::Pos {
-                        row: pos.row,
-                        col: size.cols - 1,
-                    })
-                    // pos.row is valid, since it comes directly from
-                    // self.grid().pos() which we assume to always have a valid
-                    // row value. size.cols - 1 is also always a valid column.
-                    .unwrap();
-                if last_cell.has_contents()
-                    || last_cell.is_wide_continuation()
-                {
-                    wrap = true;
-                }
-            }
-            self.grid_mut().col_wrap(width, wrap);
-        } else {
-            // DECAWM disabled: never wrap. Clamp the cursor to the right margin
-            // so a character at the last column is overwritten by the next one
-            // rather than wrapping to the following row.
-            self.grid_mut().col_clamp();
-        }
-        let pos = self.grid().pos();
-
-        if width == 0 {
-            if pos.col > 0 {
-                let mut prev_cell = self
-                    .grid_mut()
-                    .drawing_cell_mut(crate::grid::Pos {
-                        row: pos.row,
-                        col: pos.col - 1,
-                    })
-                    // pos.row is valid, since it comes directly from
-                    // self.grid().pos() which we assume to always have a
-                    // valid row value. pos.col - 1 is valid because we just
-                    // checked for pos.col > 0.
-                    .unwrap();
-                if prev_cell.is_wide_continuation() {
-                    prev_cell = self
-                        .grid_mut()
-                        .drawing_cell_mut(crate::grid::Pos {
+            // didn't already have contents. don't try to handle the case
+            // where a character wraps because there was only one column left
+            // in the previous row - literally everything handles this case
+            // differently, and this is tmux behavior (and also the
+            // simplest). i'm open to reconsidering this behavior, but only
+            // with a really good reason (xterm handles this by introducing
+            // the concept of triple width cells, which i really don't want
+            // to do).
+            if self.mode(MODE_AUTOWRAP) {
+                let mut wrap = false;
+                // Overflow-safe form: `pos.col + width` overflows u16 when
+                // cols == u16::MAX at pending wrap. Safe here because
+                // `width > size.cols` already returned above.
+                if pos.col > size.cols - width {
+                    let last_cell = self
+                        .grid()
+                        .drawing_cell(crate::grid::Pos {
                             row: pos.row,
-                            col: pos.col - 2,
-                        })
-                        // pos.row is valid, since it comes directly from
-                        // self.grid().pos() which we assume to always have a
-                        // valid row value. we know pos.col - 2 is valid
-                        // because the cell at pos.col - 1 is a wide
-                        // continuation character, which means there must be
-                        // the first half of the wide character before it.
-                        .unwrap();
-                }
-                prev_cell.append(c);
-            } else if pos.row > 0 {
-                let prev_row = self
-                    .grid()
-                    .drawing_row(pos.row - 1)
-                    // pos.row is valid, since it comes directly from
-                    // self.grid().pos() which we assume to always have a
-                    // valid row value. pos.row - 1 is valid because we just
-                    // checked for pos.row > 0.
-                    .unwrap();
-                if prev_row.wrapped() {
-                    let mut prev_cell = self
-                        .grid_mut()
-                        .drawing_cell_mut(crate::grid::Pos {
-                            row: pos.row - 1,
                             col: size.cols - 1,
                         })
                         // pos.row is valid, since it comes directly from
                         // self.grid().pos() which we assume to always have a
-                        // valid row value. pos.row - 1 is valid because we
-                        // just checked for pos.row > 0. col of size.cols - 1
-                        // is always valid.
+                        // valid row value. size.cols - 1 is also always a
+                        // valid column.
                         .unwrap();
-                    if prev_cell.is_wide_continuation() {
-                        prev_cell = self
-                            .grid_mut()
-                            .drawing_cell_mut(crate::grid::Pos {
-                                row: pos.row - 1,
-                                col: size.cols - 2,
-                            })
-                            // pos.row is valid, since it comes directly from
-                            // self.grid().pos() which we assume to always
-                            // have a valid row value. pos.row - 1 is valid
-                            // because we just checked for pos.row > 0. col of
-                            // size.cols - 2 is valid because the cell at
-                            // size.cols - 1 is a wide continuation character,
-                            // so it must have the first half of the wide
-                            // character before it.
-                            .unwrap();
+                    if last_cell.has_contents()
+                        || last_cell.is_wide_continuation()
+                    {
+                        wrap = true;
                     }
-                    prev_cell.append(c);
+                }
+                self.grid_mut().col_wrap(width, wrap);
+            } else {
+                // DECAWM off: never wrap. Clamp the start column so a
+                // wide character fits inside the row.
+                if pos.col > size.cols - width {
+                    self.grid_mut().col_set(size.cols - width);
                 }
             }
+            // col_wrap always sets self.grid().pos() to a valid cell
+            base_pos = self.grid().pos();
+            if self.mode(MODE_INSERT) && base_pos.col < size.cols {
+                // IRM insert mode: shift the rest of the row right so
+                // the new character is inserted at the cursor instead
+                // of overwriting (editors like pico use CSI 4h/4l). Shift
+                // by the character's full width so a wide character's
+                // continuation cell does not clobber the shifted cell.
+                self.grid_mut().insert_cells(width);
+            }
+            cell_was_wide =
+                self.grid().drawing_cell(base_pos).unwrap().is_wide();
+
+            self.grid_mut()
+                .drawing_cell_mut(base_pos)
+                .unwrap()
+                .set(c, attrs);
+            if self.mode(MODE_AUTOWRAP) {
+                self.grid_mut().col_inc(width);
+            } else {
+                // DECAWM off: stop at the margin (no pending wrap);
+                // the next character overwrites the last column.
+                // Record (on the grid, after the clamp primitive resets
+                // it) whether the advance was clamped *at* the margin
+                // so a following zero-width character attaches to the
+                // margin cell instead of the penultimate one.
+                let clamped = base_pos.col.saturating_add(width)
+                    > size.cols.saturating_sub(1);
+                self.grid_mut().col_inc_clamp(width);
+                self.grid_mut().set_clamped_at_margin(clamped);
+            }
         } else {
+            // With DECAWM off, a character written at the right margin
+            // leaves the cursor clamped *on* that cell
+            // (`clamped_at_margin`), so the base is the cell at the
+            // cursor. Otherwise (including autowrap pending wrap, where
+            // the cursor is one past the last column) the base is the
+            // cell before the cursor.
+            let at_clamped_margin = !self.mode(MODE_AUTOWRAP)
+                && self.grid().clamped_at_margin()
+                && size.cols > 0
+                && pos.col == size.cols - 1;
+            let base_col = if at_clamped_margin {
+                pos.col
+            } else if pos.col == 0 {
+                // a continuation character without a base character
+                // before it is meaningless
+                return;
+            } else {
+                pos.col - 1
+            };
+
+            // pos.row is valid, since it comes directly from
+            // self.grid().pos() which we assume to always have a
+            // valid row value. base_col is valid per the checks above.
+            base_pos = crate::grid::Pos {
+                row: pos.row,
+                col: base_col,
+            };
             if self
                 .grid()
-                .drawing_cell(pos)
-                // pos.row is valid because we assume self.grid().pos() to
-                // always have a valid row value. pos.col is valid because we
-                // called col_wrap() immediately before this, which ensures
-                // that self.grid().pos().col has a valid value.
+                .drawing_cell(base_pos)
                 .unwrap()
                 .is_wide_continuation()
             {
-                let prev_cell = self
-                    .grid_mut()
-                    .drawing_cell_mut(crate::grid::Pos {
-                        row: pos.row,
-                        col: pos.col - 1,
-                    })
-                    // pos.row is valid because we assume self.grid().pos() to
-                    // always have a valid row value. pos.col is valid because
-                    // we called col_wrap() immediately before this, which
-                    // ensures that self.grid().pos().col has a valid value.
-                    // pos.col - 1 is valid because the cell at pos.col is a
-                    // wide continuation character, so it must have the first
-                    // half of the wide character before it.
-                    .unwrap();
-                prev_cell.clear(attrs);
-            }
-
-            if self
-                .grid()
-                .drawing_cell(pos)
-                // pos.row is valid because we assume self.grid().pos() to
-                // always have a valid row value. pos.col is valid because we
-                // called col_wrap() immediately before this, which ensures
-                // that self.grid().pos().col has a valid value.
-                .unwrap()
-                .is_wide()
-            {
-                let next_cell = self
-                    .grid_mut()
-                    .drawing_cell_mut(crate::grid::Pos {
-                        row: pos.row,
-                        col: pos.col + 1,
-                    })
-                    // pos.row is valid because we assume self.grid().pos() to
-                    // always have a valid row value. pos.col is valid because
-                    // we called col_wrap() immediately before this, which
-                    // ensures that self.grid().pos().col has a valid value.
-                    // pos.col + 1 is valid because the cell at pos.col is a
-                    // wide character, so it must have the second half of the
-                    // wide character after it.
-                    .unwrap();
-                next_cell.set(' ', attrs);
-            }
-
-            if self.mode(MODE_INSERT) && pos.col < size.cols {
-                // IRM insert mode: shift the rest of the row right so the new
-                // character is inserted at the cursor instead of overwriting
-                // the existing cell (editors like pico use CSI 4h/4l for
-                // mid-line insertion).
-                self.grid_mut().insert_cells(1);
-            }
-            let cell = self
-                .grid_mut()
-                .drawing_cell_mut(pos)
-                // pos.row is valid because we assume self.grid().pos() to
-                // always have a valid row value. pos.col is valid because we
-                // called col_wrap() immediately before this, which ensures
-                // that self.grid().pos().col has a valid value.
-                .unwrap();
-            cell.set(c, attrs);
-            if self.mode(MODE_AUTOWRAP) {
-                self.grid_mut().col_inc(1);
-            } else {
-                // With autowrap disabled, writing the last column must not leave
-                // the cursor past the margin (no pending-wrap state); the next
-                // character overwrites the last column instead.
-                self.grid_mut().col_inc_clamp(1);
-            }
-            if width > 1 {
-                let pos = self.grid().pos();
-                if self
-                    .grid()
-                    .drawing_cell(pos)
-                    // pos.row is valid because we assume self.grid().pos() to
-                    // always have a valid row value. pos.col is valid because
-                    // we called col_wrap() earlier, which ensures that
-                    // self.grid().pos().col has a valid value. this is true
-                    // even though we just called col_inc, because this branch
-                    // only happens if width > 1, and col_wrap takes width
-                    // into account.
-                    .unwrap()
-                    .is_wide()
-                {
-                    let next_next_pos = crate::grid::Pos {
-                        row: pos.row,
-                        col: pos.col + 1,
-                    };
-                    let next_next_cell = self
-                        .grid_mut()
-                        .drawing_cell_mut(next_next_pos)
-                        // pos.row is valid because we assume
-                        // self.grid().pos() to always have a valid row value.
-                        // pos.col is valid because we called col_wrap()
-                        // earlier, which ensures that self.grid().pos().col
-                        // has a valid value. this is true even though we just
-                        // called col_inc, because this branch only happens if
-                        // width > 1, and col_wrap takes width into account.
-                        // pos.col + 1 is valid because the cell at pos.col is
-                        // wide, and so it must have the second half of the
-                        // wide character after it.
-                        .unwrap();
-                    next_next_cell.clear(attrs);
-                    if next_next_pos.col == size.cols - 1 {
-                        self.grid_mut()
-                            .drawing_row_mut(pos.row)
-                            // we assume self.grid().pos().row is always valid
-                            .unwrap()
-                            .wrap(false);
-                    }
+                // The candidate is the second half of a wide character;
+                // attach to its first half instead. Guard column 0: an
+                // orphaned continuation there has no first half.
+                if base_pos.col == 0 {
+                    return;
                 }
-                let next_cell = self
-                    .grid_mut()
-                    .drawing_cell_mut(pos)
-                    // pos.row is valid because we assume self.grid().pos() to
-                    // always have a valid row value. pos.col is valid because
-                    // we called col_wrap() earlier, which ensures that
-                    // self.grid().pos().col has a valid value. this is true
-                    // even though we just called col_inc, because this branch
-                    // only happens if width > 1, and col_wrap takes width
-                    // into account.
-                    .unwrap();
-                next_cell.clear(crate::attrs::Attrs::default());
-                next_cell.set_wide_continuation(true);
+                base_pos.col -= 1;
+            }
+
+            // A VS16 can promote its base cell to wide (2 columns). On a
+            // 1-column screen a wide glyph can never be materialized:
+            // refuse the promotion instead of appending and then
+            // panicking on the nonexistent continuation cell.
+            if size.cols < 2 && c == '\u{FE0F}' {
+                return;
+            }
+
+            let base_attrs =
+                *self.grid().drawing_cell(base_pos).unwrap().attrs();
+            cell_was_wide =
+                self.grid().drawing_cell(base_pos).unwrap().is_wide();
+
+            self.grid_mut()
+                .drawing_cell_mut(base_pos)
+                .unwrap()
+                .append(c);
+            let cell_is_wide =
+                self.grid().drawing_cell(base_pos).unwrap().is_wide();
+            if !cell_was_wide && cell_is_wide {
                 if self.mode(MODE_AUTOWRAP) {
-                    self.grid_mut().col_inc(1);
+                    // Capture contents/attrs *before* col_wrap: wrapping
+                    // at the bottom of the screen scrolls the grid up,
+                    // invalidating base_pos. When the wrap will happen
+                    // (cursor at/past the right margin), also clear the
+                    // promoted cell *before* wrapping: on a 1-row screen
+                    // the wrap scrolls that row into the scrollback, and
+                    // clearing it afterwards via post-scroll coordinates
+                    // would clear a cell on the fresh live row instead,
+                    // leaving a duplicated orphaned wide cell in the
+                    // scrolled-off history row.
+                    let contents = self
+                        .grid()
+                        .drawing_cell(base_pos)
+                        .unwrap()
+                        .contents()
+                        .to_string();
+                    if self.grid().pos().col >= size.cols {
+                        self.grid_mut()
+                            .drawing_cell_mut(base_pos)
+                            .unwrap()
+                            .clear(attrs);
+                    }
+                    self.grid_mut().col_wrap(1, false);
+                    // col_wrap always leaves self.grid().pos() on a valid
+                    // cell, so .drawing_cell(new_pos).unwrap() will always
+                    // be valid.
+                    let new_pos = self.grid().pos();
+                    if new_pos.col == 0 {
+                        if self.mode(MODE_INSERT) {
+                            // The cursor sits at the start of the target
+                            // row; shift its existing cells right by the
+                            // glyph's full width (2) so it is inserted
+                            // instead of clobbering columns 0 and 1.
+                            self.grid_mut().insert_cells(2);
+                        }
+                        self.grid_mut()
+                            .drawing_cell_mut(new_pos)
+                            .unwrap()
+                            .set_contents(&contents, base_attrs);
+                        self.grid_mut().col_inc(2);
+                        base_pos = new_pos;
+                    } else {
+                        if self.mode(MODE_INSERT) {
+                            // The cursor sits on the continuation cell;
+                            // shift the rest of the row right so the new
+                            // continuation does not clobber it.
+                            self.grid_mut().insert_cells(1);
+                        }
+                        self.grid_mut().col_inc(1);
+                    }
+                } else if base_pos.col + 1 >= size.cols {
+                    // DECAWM off and no room to widen at the margin:
+                    // drop the appended char instead of wrapping.
+                    let mut contents2 = self
+                        .grid()
+                        .drawing_cell(base_pos)
+                        .unwrap()
+                        .contents()
+                        .to_string();
+                    contents2.pop();
+                    self.grid_mut()
+                        .drawing_cell_mut(base_pos)
+                        .unwrap()
+                        .set_contents(&contents2, base_attrs);
                 } else {
+                    if self.mode(MODE_INSERT) {
+                        self.grid_mut().insert_cells(1);
+                    }
                     self.grid_mut().col_inc_clamp(1);
+                }
+            }
+        }
+
+        let cell_is_wide =
+            self.grid().drawing_cell(base_pos).unwrap().is_wide();
+
+        if base_pos.col > 0 {
+            let prev_cell = self
+                .grid_mut()
+                .drawing_cell_mut(crate::grid::Pos {
+                    row: base_pos.row,
+                    col: base_pos.col - 1,
+                })
+                // pos.row is assumed valid, and pos.col was just
+                // checked to be greater than 0.
+                .unwrap();
+            if prev_cell.is_wide() {
+                prev_cell.clear(*prev_cell.attrs());
+            }
+        }
+
+        // The continuation-cell lookups below are guarded (checked_add +
+        // if-let) rather than unwrapped: a wide cell orphaned at the
+        // right margin by a resize or scroll must not panic here.
+        if cell_was_wide && !cell_is_wide {
+            if let Some(next_col) = base_pos.col.checked_add(1) {
+                if let Some(next_cell) =
+                    self.grid_mut().drawing_cell_mut(crate::grid::Pos {
+                        row: base_pos.row,
+                        col: next_col,
+                    })
+                {
+                    next_cell.set(' ', attrs);
+                }
+            }
+        }
+
+        if !cell_was_wide && cell_is_wide {
+            if let Some(next_col) = base_pos.col.checked_add(1) {
+                let next_cell_was_wide = self
+                    .grid_mut()
+                    .drawing_cell_mut(crate::grid::Pos {
+                        row: base_pos.row,
+                        col: next_col,
+                    })
+                    .is_some_and(|next_cell| {
+                        let was_wide = next_cell.is_wide();
+                        next_cell.clear(crate::attrs::Attrs::default());
+                        next_cell.set_wide_continuation(true);
+                        was_wide
+                    });
+                if next_cell_was_wide {
+                    if let Some(next_next_col) = base_pos.col.checked_add(2) {
+                        // the cell at base_pos.col + 1 was previously wide, so
+                        // it must have had a continuation cell after it.
+                        if let Some(next_next_cell) = self
+                            .grid_mut()
+                            .drawing_cell_mut(crate::grid::Pos {
+                                row: base_pos.row,
+                                col: next_next_col,
+                            })
+                        {
+                            next_next_cell.clear(attrs);
+                        }
+                        if next_next_col == size.cols - 1 {
+                            if let Some(row) =
+                                self.grid_mut().drawing_row_mut(base_pos.row)
+                            {
+                                row.wrap(false);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1121,6 +1174,7 @@ impl Screen {
             0 => self.grid_mut().erase_all_forward(attrs),
             1 => self.grid_mut().erase_all_backward(attrs),
             2 => self.grid_mut().erase_all(attrs),
+            3 => self.clear_scrollback(),
             _ => unhandled(self),
         }
     }
@@ -1143,13 +1197,21 @@ impl Screen {
         let attrs = self.attrs;
         match mode {
             0 => {
-                // If the cursor sits at the pending-wrap position (col == cols),
-                // an erase-to-EOL would cover an empty range and leave the last
-                // column stale. Clamp to the right margin so it is cleared.
-                if self.grid().pos().col >= self.grid().size().cols {
+                // Pending wrap (col == cols): erase range would be
+                // empty, so clamp to the margin to clear the last
+                // cell, then restore pending wrap. Producers emit
+                // EL0 at the margin between full-width rows; losing
+                // pending wrap overwrites the last cell with the
+                // next row's first char instead of wrapping.
+                let pending =
+                    self.grid().pos().col >= self.grid().size().cols;
+                if pending {
                     self.grid_mut().col_clamp();
                 }
                 self.grid_mut().erase_row_forward(attrs);
+                if pending {
+                    self.grid_mut().col_inc(1);
+                }
             }
             1 => self.grid_mut().erase_row_backward(attrs),
             2 => self.grid_mut().erase_row(attrs),
@@ -1240,7 +1302,10 @@ impl Screen {
             match param {
                 [1] => self.set_mode(MODE_APPLICATION_CURSOR),
                 [6] => self.grid_mut().set_origin_mode(true),
-                [7] => self.set_mode(MODE_AUTOWRAP),
+                [7] => {
+                    self.set_mode(MODE_AUTOWRAP);
+                    self.grid_mut().set_clamped_at_margin(false);
+                }
                 [9] => self.set_mouse_mode(MouseProtocolMode::Press),
                 [25] => self.clear_mode(MODE_HIDE_CURSOR),
                 [47] => self.enter_alternate_grid(),
@@ -1283,7 +1348,10 @@ impl Screen {
                     // Cancel any pending wrap (cursor at col == size.cols): clamp
                     // back to the right margin so subsequent writes overwrite the
                     // last column instead of spilling onto the next row.
+                    let pending =
+                        self.grid().pos().col >= self.grid().size().cols;
                     self.grid_mut().col_clamp();
+                    self.grid_mut().set_clamped_at_margin(pending);
                 }
                 [9] => self.clear_mouse_mode(MouseProtocolMode::Press),
                 [25] => self.set_mode(MODE_HIDE_CURSOR),
@@ -1561,7 +1629,9 @@ mod tests {
     }
 
     /// EL 0 (`ESC[0K`) at the pending-wrap column must clear the last column
-    /// instead of erasing an empty range.
+    /// instead of erasing an empty range, and must keep pending wrap so
+    /// the next char flows to (row + 1, col 0) instead of overwriting
+    /// the margin cell.
     #[test]
     fn el_clears_last_column_in_pending_wrap_state() {
         let mut parser = Parser::new(24, 80, 0);
@@ -1576,6 +1646,18 @@ mod tests {
         assert!(
             parser.screen().cell(0, 79).unwrap().contents().is_empty(),
             "EL 0 must clear the last column even at the pending-wrap position"
+        );
+        assert_eq!(
+            parser.screen().cursor_position(),
+            (0, 80),
+            "EL 0 must retain pending wrap"
+        );
+
+        parser.process(b"1");
+        assert_eq!(
+            parser.screen().cell(1, 0).unwrap().contents(),
+            "1",
+            "next char must wrap to the next row, not overwrite the margin"
         );
     }
 

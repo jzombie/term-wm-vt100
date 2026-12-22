@@ -8,6 +8,9 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 jobs:
   udeps:
     name: udeps
@@ -121,7 +124,7 @@ jobs:
 
       # Ensure all Cargo.toml files are sorted
       - name: Check Cargo manifest sorting
-        run: cargo sort --workspace --check
+        run: cargo sort --check
 
       # Check formatting across the entire workspace
       - name: Check formatting

@@ -16,6 +16,8 @@ fn origin_mode() {
 fn scrollback() {
     let mut parser = term_wm_vt100::Parser::new(24, 80, 10);
 
+    assert_eq!(parser.screen().scrollback_len(), 10);
+
     parser.process(b"1\r\n2\r\n3\r\n4\r\n5\r\n6\r\n7\r\n8\r\n9\r\n10\r\n11\r\n12\r\n13\r\n14\r\n15\r\n16\r\n17\r\n18\r\n19\r\n20\r\n21\r\n22\r\n23\r\n24");
     assert_eq!(
         parser.screen().contents(),
@@ -177,6 +179,15 @@ fn edge_of_screen() {
 }
 
 #[test]
+fn one_row_wrap_does_not_panic() {
+    let mut parser = term_wm_vt100::Parser::new(1, 1, 10);
+
+    parser.process(b"ab");
+
+    assert_eq!(parser.screen().contents(), "b");
+}
+
+#[test]
 fn scrollback_larger_than_rows() {
     let mut parser = term_wm_vt100::Parser::new(3, 20, 10);
 
@@ -189,6 +200,87 @@ fn scrollback_larger_than_rows() {
     // 2. Subtraction overflow
     parser.screen_mut().set_scrollback(10);
     assert_eq!(parser.screen().contents(), gen_nums(1..=3, "\n"));
+}
+
+#[test]
+fn clear_scrollback() {
+    let mut parser = term_wm_vt100::Parser::new(3, 20, 10);
+
+    parser.process(gen_nums(1..=6, "\r\n").as_bytes());
+    parser.screen_mut().set_scrollback(3);
+    assert_eq!(parser.screen().scrollback(), 3);
+    assert_eq!(parser.screen().contents(), gen_nums(1..=3, "\n"));
+
+    parser.screen_mut().clear_scrollback();
+    assert_eq!(parser.screen().scrollback(), 0);
+    assert_eq!(parser.screen().contents(), gen_nums(4..=6, "\n"));
+
+    parser.screen_mut().set_scrollback(10);
+    assert_eq!(parser.screen().scrollback(), 0);
+}
+
+#[test]
+fn erase_saved_lines_csi_3j() {
+    let mut parser = term_wm_vt100::Parser::new(3, 20, 10);
+
+    parser.process(gen_nums(1..=6, "\r\n").as_bytes());
+    assert_eq!(parser.screen().contents(), gen_nums(4..=6, "\n"));
+
+    parser.screen_mut().set_scrollback(2);
+    assert_eq!(parser.screen().scrollback(), 2);
+    parser.process(b"\x1b[3J");
+
+    assert_eq!(parser.screen().scrollback(), 0);
+    assert_eq!(parser.screen().contents(), gen_nums(4..=6, "\n"));
+    parser.screen_mut().set_scrollback(10);
+    assert_eq!(parser.screen().scrollback(), 0);
+}
+
+#[test]
+fn erase_saved_lines_csi_3j_preserves_modes() {
+    let mut parser = term_wm_vt100::Parser::new(3, 20, 10);
+
+    parser.process(b"\x1b[?1h\x1b[?25l\x1b[?1000h\x1b[?1006h\x1b[?2004h");
+    parser.process(gen_nums(1..=6, "\r\n").as_bytes());
+
+    parser.screen_mut().set_scrollback(2);
+    parser.process(b"\x1b[3J");
+
+    assert_eq!(parser.screen().scrollback(), 0);
+    assert_eq!(parser.screen().contents(), gen_nums(4..=6, "\n"));
+    assert!(parser.screen().application_cursor());
+    assert!(parser.screen().hide_cursor());
+    assert!(parser.screen().bracketed_paste());
+    assert_eq!(
+        parser.screen().mouse_protocol_mode(),
+        term_wm_vt100::MouseProtocolMode::PressRelease
+    );
+    assert_eq!(
+        parser.screen().mouse_protocol_encoding(),
+        term_wm_vt100::MouseProtocolEncoding::Sgr
+    );
+}
+
+#[test]
+fn scrollback_in_top_aligned_region() {
+    // Regression: inline TUIs (e.g. codex) insert finalized history into the scrollback using
+    // `SetScrollRegion(1..viewport_top)` + `\r\n` within the region. When the region top is the
+    // screen top (scroll_top == 0), scrolled-off rows must enter the scrollback — equivalent to
+    // full-screen scrolling, and matching xterm. Upstream's `!scroll_region_active()` dropped
+    // these rows unconditionally, so such TUIs never built any scrollback.
+    let mut parser = term_wm_vt100::Parser::new(6, 10, 100);
+    parser.process(b"row1\r\nrow2\r\nrow3\r\nrow4\r\nrow5\r\nrow6");
+
+    // Scroll region 1..4 (screen top to row 4), cursor to region bottom, write 3 lines with
+    // newlines -> 3 rows should land in the scrollback.
+    parser.process(b"\x1b[1;4r\x1b[4;1Hh1\r\nh2\r\nh3\r\n\x1b[r");
+
+    parser.screen_mut().set_scrollback(100);
+    assert_eq!(parser.screen().scrollback(), 3);
+    let back = parser.screen().contents();
+    assert!(back.contains("row1"));
+    assert!(back.contains("row2"));
+    assert!(back.contains("row3"));
 }
 
 #[cfg(test)]
