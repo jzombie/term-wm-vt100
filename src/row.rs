@@ -120,7 +120,15 @@ impl Row {
             }
             &mut self.cells[next]
         } else if cell.is_wide_continuation() {
-            &mut self.cells[usize::from(col - 1)]
+            let Some(prev) = col_idx.checked_sub(1) else {
+                // Orphaned continuation at column 0: no preceding wide
+                // cell exists, so clear this cell in place instead of
+                // underflowing (mirrors the right-boundary guard above).
+                let attrs = *self.cells[col_idx].attrs();
+                self.cells[col_idx].clear(attrs);
+                return;
+            };
+            &mut self.cells[prev]
         } else {
             return;
         };
@@ -528,5 +536,26 @@ mod tests {
         let cell = row.get(0).unwrap();
         assert!(!cell.is_wide(), "erased cell must no longer be wide");
         assert!(!cell.has_contents(), "erased cell must be empty");
+    }
+
+    // An orphaned wide-continuation cell at column 0 has no preceding
+    // wide cell; clear_wide must clear it in place instead of
+    // underflowing `col - 1` (mirrors the right-boundary guard).
+    #[test]
+    fn clear_wide_orphaned_continuation_at_column_zero_does_not_underflow() {
+        let attrs = crate::attrs::Attrs::default();
+        let mut row = Row::new(3);
+        row.get_mut(0).unwrap().set('x', attrs);
+        row.get_mut(0).unwrap().set_wide_continuation(true);
+        assert!(row.get(0).unwrap().is_wide_continuation());
+
+        row.clear_wide(0);
+
+        let cell = row.get(0).unwrap();
+        assert!(!cell.is_wide_continuation());
+        assert!(
+            !cell.has_contents(),
+            "orphaned continuation must be cleared"
+        );
     }
 }

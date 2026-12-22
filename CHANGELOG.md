@@ -5,10 +5,37 @@
 ### Added
 
 * Support for clearing scrollback with `Screen::clear_scrollback` and `CSI 3 J`.
+* `Screen::scrollback_len()` — returns the configured maximum scrollback
+  capacity (the limit passed to `Parser::new`), not the number of lines
+  currently stored.
+* Support for `CSI f` (HVP, horizontal and vertical position), equivalent
+  to `CSI H` (CUP).
+* VS16 emoji-presentation width promotion: a narrow base character
+  followed by `U+FE0F` (e.g. `❤️`) now occupies two columns, with the
+  following column becoming its wide continuation.
+* Scrollback retention for top-aligned scroll regions: rows scrolled off
+  the top of a scroll region whose top is the screen top
+  (`scroll_top == 0`, e.g. `CSI 1;4r` used by inline TUIs to insert
+  finalized history) now enter the scrollback, matching xterm.
 
 ### Fixed
 
 * `EL 0` (`CSI K`) at the pending-wrap position now erases the final column and retains pending wrap instead of losing it.
+* VS16 promotion at the right margin no longer corrupts the grid when the
+  resulting wrap scrolls the screen (stale pre-scroll coordinates), and no
+  longer panics on 1-column screens; on such screens the promotion is
+  refused and the base character stays narrow.
+* Combining characters and VS16 following a character written at the
+  right margin with DECAWM (`CSI ? 7 l`) off now attach to the margin
+  cell instead of the penultimate cell.
+* IRM insert mode (`CSI 4 h`) now shifts by the inserted character's
+  width (and on VS16 promotion — by one cell, or by two when the
+  promotion wraps to the next row), so wide characters no longer
+  clobber the shifted cell with their continuation.
+* Panics in `Row`/`Grid` hardening from the resize/reflow work: `Row::resize`
+  delegating to `truncate` (orphaned wide cell at the shrink boundary),
+  `Row::erase` on a wide cell in a one-column row, `Row::clear_wide` at
+  either row boundary, and the 1-row `col_wrap` guard.
 
 ## [0.16.2-patch7] - 2026-11-14
 

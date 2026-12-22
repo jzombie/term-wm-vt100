@@ -68,6 +68,7 @@ impl Cell {
     pub(crate) fn set_contents(&mut self, s: &str, a: crate::attrs::Attrs) {
         let mut chars = s.chars();
         let Some(c) = chars.next() else {
+            self.clear(a);
             return;
         };
         self.set(c, a);
@@ -191,5 +192,26 @@ impl Cell {
     #[must_use]
     pub fn inverse(&self) -> bool {
         self.attrs.inverse()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // set_contents("") must clear the cell (contents, wide flags, attrs)
+    // rather than silently leaving stale state behind.
+    #[test]
+    fn set_contents_empty_clears_cell() {
+        let attrs = crate::attrs::Attrs::default();
+        let mut cell = Cell::new();
+        cell.set('\u{4E2D}', attrs);
+        assert!(cell.is_wide() && cell.has_contents());
+
+        cell.set_contents("", attrs);
+
+        assert!(!cell.has_contents());
+        assert!(!cell.is_wide());
+        assert!(!cell.is_wide_continuation());
     }
 }
