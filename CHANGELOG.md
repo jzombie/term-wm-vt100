@@ -6,6 +6,10 @@
 
 * Support for clearing scrollback with `Screen::clear_scrollback` and `CSI 3 J`.
 
+### Fixed
+
+* `EL 0` (`CSI K`) at the pending-wrap position now erases the final column and retains pending wrap instead of losing it.
+
 ## [0.16.2-patch7] - 2026-11-14
 
 ### Changed
