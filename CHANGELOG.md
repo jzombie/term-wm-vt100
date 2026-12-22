@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.18.1-patch.1] - 2026-12-22
+
+### Added
+
+* `Screen::clear_alternate_grid` clears every alternate-screen cell to a
+  default blank cell without feeding synthetic escape bytes through the
+  parser (in-flight escape and UTF-8 sequences survive untouched), with
+  no Background Color Erase flood, and with pending wrap clamped back
+  to the last column.
+
 ## [0.18.1] - 2026-12-22
 
 ### Added
