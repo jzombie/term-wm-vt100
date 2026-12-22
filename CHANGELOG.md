@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+
+* Support for clearing scrollback with `Screen::clear_scrollback` and `CSI 3 J`.
+
 ## [0.16.2-patch7] - 2026-11-14
 
 ### Changed

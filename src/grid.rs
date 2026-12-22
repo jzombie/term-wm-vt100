@@ -663,6 +663,11 @@ impl Grid {
         self.scrollback_offset = rows.min(self.scrollback.len());
     }
 
+    pub fn clear_scrollback(&mut self) {
+        self.scrollback.clear();
+        self.scrollback_offset = 0;
+    }
+
     pub fn write_contents(&self, contents: &mut String) {
         let mut wrapping = false;
         for row in self.visible_rows() {
@@ -1027,7 +1032,14 @@ impl Grid {
             self.rows
                 .insert(usize::from(self.scroll_bottom) + 1, self.new_row());
             let removed = self.rows.remove(usize::from(self.scroll_top));
-            if self.scrollback_len > 0 && !self.scroll_region_active() {
+            // A scrolled-off row belongs in the scrollback only when it leaves the top of the
+            // screen, i.e. when the scroll region starts at the screen top (scroll_top == 0).
+            // Upstream used `!scroll_region_active()`, which dropped the row whenever ANY scroll
+            // region was set. That broke inline TUIs (e.g. codex) that insert finalized history
+            // via `SetScrollRegion(1..viewport_top)` + `\r\n` / reverse-index — they never built
+            // any scrollback. With `scroll_top == 0`, full-screen scrolling is unchanged and we
+            // save only when the region includes the screen top (matching xterm).
+            if self.scrollback_len > 0 && self.scroll_top == 0 {
                 self.scrollback.push_back(removed);
                 while self.scrollback.len() > self.scrollback_len {
                     self.scrollback.pop_front();
@@ -1065,10 +1077,6 @@ impl Grid {
 
     fn in_scroll_region(&self) -> bool {
         self.pos.row >= self.scroll_top && self.pos.row <= self.scroll_bottom
-    }
-
-    fn scroll_region_active(&self) -> bool {
-        self.scroll_top != 0 || self.scroll_bottom != self.size.rows - 1
     }
 
     pub fn set_origin_mode(&mut self, mode: bool) {
@@ -1140,19 +1148,31 @@ impl Grid {
     }
 
     pub fn col_wrap(&mut self, width: u16, wrap: bool) {
-        if self.pos.col > self.size.cols - width {
-            let mut prev_pos = self.pos;
-            self.pos.col = 0;
-            let scrolled = self.row_inc_scroll(1);
-            prev_pos.row -= scrolled;
-            let new_pos = self.pos;
-            self.drawing_row_mut(prev_pos.row)
-                // we assume self.pos.row is always valid, and so prev_pos.row
-                // must be valid because it is always less than or equal to
-                // self.pos.row
-                .unwrap()
-                .wrap(wrap && prev_pos.row + 1 == new_pos.row);
+        if self.pos.col <= self.size.cols - width {
+            // we haven't reached the end of the row yet
+            return;
         }
+
+        let mut prev_pos = self.pos;
+        self.pos.col = 0;
+        let scrolled = self.row_inc_scroll(1);
+        if prev_pos.row == 0 && scrolled > 0 {
+            // we're trying to scroll but we're already at the top of the
+            // grid - this can happen when the grid height is set to 1. in
+            // this case, we want to do the scrolling (via row_inc_scroll)
+            // but don't want to set the wrap state (since it never makes
+            // sense on a 1-height grid).
+            return;
+        }
+
+        prev_pos.row -= scrolled;
+        let new_pos = self.pos;
+        self.drawing_row_mut(prev_pos.row)
+            // we assume self.pos.row is always valid, and so prev_pos.row
+            // must be valid because it is always less than or equal to
+            // self.pos.row
+            .unwrap()
+            .wrap(wrap && prev_pos.row + 1 == new_pos.row);
     }
 
     fn row_clamp_top(&mut self, limit_to_scroll_region: bool) -> u16 {
