@@ -15,6 +15,11 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+# Least privilege: jobs only read the repo. The coverage job grants
+# itself the extra permission Coveralls needs, below.
+permissions:
+  contents: read
+
 jobs:
   test_matrix:
     name: test (OS=${{ matrix.os }}, Features=${{ matrix.name }})
@@ -98,6 +103,10 @@ jobs:
     name: coverage (cargo-llvm-cov)
     runs-on: ubuntu-latest
     needs: test_matrix
+    # Coveralls uses the token to create its check run for the report.
+    permissions:
+      contents: read
+      checks: write
     outputs:
       line_coverage: ${{ steps.cov-summary.outputs.line_percent }}
     steps:
