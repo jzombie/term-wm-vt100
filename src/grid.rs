@@ -1,18 +1,35 @@
 use crate::term::BufWrite as _;
 
+/// Rows are held behind `Arc` so cloning a grid (as embedders do to
+/// snapshot the screen each frame) copies row pointers instead of every
+/// cell in the scrollback. Writes go through `Arc::make_mut`, which
+/// copies a row only when a snapshot still shares it (copy-on-write).
+type SharedRow = std::sync::Arc<crate::row::Row>;
+
 #[derive(Clone, Debug)]
 pub struct Grid {
     size: Size,
     pos: Pos,
     saved_pos: Pos,
-    rows: Vec<crate::row::Row>,
+    rows: Vec<SharedRow>,
     scroll_top: u16,
     scroll_bottom: u16,
     origin_mode: bool,
     saved_origin_mode: bool,
-    scrollback: std::collections::VecDeque<crate::row::Row>,
+    scrollback: std::collections::VecDeque<SharedRow>,
     scrollback_len: usize,
     scrollback_offset: usize,
+    /// Total rows dropped from the front of the combined
+    /// scrollback-plus-rows space since creation: capacity evictions in
+    /// `scroll_up`, rows discarded outright by `scroll_up` when the
+    /// scrollback capacity is zero, plus every row removed by
+    /// `clear_scrollback`. Rows dropped by a resize reflow rebuild do not
+    /// count, because rewrapping changes row counts throughout the buffer
+    /// and no constant shift describes that rebuild. Embedders that store
+    /// positions as indexes into the combined scrollback-plus-rows space
+    /// can subtract the delta of this counter to keep those positions
+    /// pointing at the same lines.
+    scrollback_evicted_rows: u64,
     /// True only when the last graphic character written with DECAWM off
     /// was clamped at the right margin: the cursor then sits *on* the
     /// last written cell (`pos.col == cols - 1`) rather than one past it,
@@ -38,6 +55,7 @@ impl Grid {
             scrollback: std::collections::VecDeque::new(),
             scrollback_len,
             scrollback_offset: 0,
+            scrollback_evicted_rows: 0,
             clamped_at_margin: false,
         }
     }
@@ -47,7 +65,7 @@ impl Grid {
             self.clamped_at_margin = false;
             self.rows.extend(
                 std::iter::repeat_with(|| {
-                    crate::row::Row::new(self.size.cols)
+                    SharedRow::new(crate::row::Row::new(self.size.cols))
                 })
                 .take(usize::from(self.size.rows)),
             );
@@ -56,6 +74,10 @@ impl Grid {
 
     fn new_row(&self) -> crate::row::Row {
         crate::row::Row::new(self.size.cols)
+    }
+
+    fn new_shared_row(&self) -> SharedRow {
+        SharedRow::new(self.new_row())
     }
 
     pub fn clear(&mut self) {
@@ -150,9 +172,10 @@ impl Grid {
         }
 
         for row in &mut self.rows {
-            row.resize(size.cols, crate::Cell::new());
+            SharedRow::make_mut(row).resize(size.cols, crate::Cell::new());
         }
-        self.rows.resize(usize::from(size.rows), self.new_row());
+        self.rows
+            .resize(usize::from(size.rows), self.new_shared_row());
 
         if self.scroll_bottom >= size.rows {
             self.scroll_bottom = size.rows - 1;
@@ -452,9 +475,12 @@ impl Grid {
             }
         }
 
-        // Reassemble the scrollback and visible rows.
+        // Wrap the rebuilt rows for shared storage, then reassemble the
+        // scrollback and visible rows.
+        let all_new: Vec<SharedRow> =
+            all_new.into_iter().map(SharedRow::new).collect();
         self.scrollback = all_new[..hold].to_vec().into();
-        let mut visible: Vec<crate::row::Row> = all_new[hold..].to_vec();
+        let mut visible: Vec<SharedRow> = all_new[hold..].to_vec();
 
         // Bottom-anchor short content: when the screen grows TALLER and the
         // cursor was resting on a non-blank (prompt) row at the old bottom while
@@ -472,7 +498,8 @@ impl Grid {
         {
             let pad = new_rows - visible.len();
             let mut padded = Vec::with_capacity(new_rows);
-            padded.resize(pad, crate::row::Row::new(new_cols));
+            padded
+                .resize(pad, SharedRow::new(crate::row::Row::new(new_cols)));
             padded.extend(visible);
             visible = padded;
 
@@ -487,7 +514,8 @@ impl Grid {
 
         self.rows = visible;
         while self.rows.len() < new_rows {
-            self.rows.push(crate::row::Row::new(new_cols));
+            self.rows
+                .push(SharedRow::new(crate::row::Row::new(new_cols)));
         }
 
         // Keep the legacy scroll-region adjustment semantics on resize: the
@@ -645,6 +673,7 @@ impl Grid {
         let rows_len = self.rows.len();
         self.scrollback
             .iter()
+            .map(|row| &**row)
             .skip(scrollback_len - self.scrollback_offset)
             // when scrollback_offset > rows_len (e.g. rows = 3,
             // scrollback_len = 10, offset = 9) the skip(10 - 9)
@@ -656,18 +685,21 @@ impl Grid {
             .chain(
                 self.rows
                     .iter()
+                    .map(|row| &**row)
                     .take(rows_len.saturating_sub(self.scrollback_offset)),
             )
     }
 
     pub fn drawing_rows(&self) -> impl Iterator<Item = &crate::row::Row> {
-        self.rows.iter()
+        self.rows.iter().map(|row| &**row)
     }
 
     pub fn drawing_rows_mut(
         &mut self,
     ) -> impl Iterator<Item = &mut crate::row::Row> {
-        self.rows.iter_mut()
+        // Copy-on-write: a row still shared with a cloned snapshot is
+        // copied on first write, leaving the snapshot untouched.
+        self.rows.iter_mut().map(SharedRow::make_mut)
     }
 
     pub fn visible_row(&self, row: u16) -> Option<&crate::row::Row> {
@@ -712,11 +744,22 @@ impl Grid {
         self.scrollback_offset
     }
 
+    /// Total rows dropped from the front of the scrollback since creation.
+    /// See the `scrollback_evicted_rows` field documentation for exactly
+    /// which removals count.
+    pub fn scrollback_evicted_rows(&self) -> u64 {
+        self.scrollback_evicted_rows
+    }
+
     pub fn set_scrollback(&mut self, rows: usize) {
         self.scrollback_offset = rows.min(self.scrollback.len());
     }
 
     pub fn clear_scrollback(&mut self) {
+        let removed =
+            u64::try_from(self.scrollback.len()).unwrap_or(u64::MAX);
+        self.scrollback_evicted_rows =
+            self.scrollback_evicted_rows.saturating_add(removed);
         self.scrollback.clear();
         self.scrollback_offset = 0;
     }
@@ -1076,17 +1119,23 @@ impl Grid {
         self.clamped_at_margin = false;
         for _ in 0..count {
             self.rows.remove(usize::from(self.scroll_bottom));
-            self.rows.insert(usize::from(self.pos.row), self.new_row());
+            self.rows
+                .insert(usize::from(self.pos.row), self.new_shared_row());
             // self.scroll_bottom is maintained to always be a valid row
-            self.rows[usize::from(self.scroll_bottom)].wrap(false);
+            SharedRow::make_mut(
+                &mut self.rows[usize::from(self.scroll_bottom)],
+            )
+            .wrap(false);
         }
     }
 
     pub fn delete_lines(&mut self, count: u16) {
         self.clamped_at_margin = false;
         for _ in 0..(count.min(self.size.rows - self.pos.row)) {
-            self.rows
-                .insert(usize::from(self.scroll_bottom) + 1, self.new_row());
+            self.rows.insert(
+                usize::from(self.scroll_bottom) + 1,
+                self.new_shared_row(),
+            );
             self.rows.remove(usize::from(self.pos.row));
         }
     }
@@ -1094,8 +1143,10 @@ impl Grid {
     pub fn scroll_up(&mut self, count: u16) {
         self.clamped_at_margin = false;
         for _ in 0..(count.min(self.size.rows - self.scroll_top)) {
-            self.rows
-                .insert(usize::from(self.scroll_bottom) + 1, self.new_row());
+            self.rows.insert(
+                usize::from(self.scroll_bottom) + 1,
+                self.new_shared_row(),
+            );
             let removed = self.rows.remove(usize::from(self.scroll_top));
             // A scrolled-off row belongs in the scrollback only when it leaves the top of the
             // screen, i.e. when the scroll region starts at the screen top (scroll_top == 0).
@@ -1104,14 +1155,29 @@ impl Grid {
             // via `SetScrollRegion(1..viewport_top)` + `\r\n` / reverse-index — they never built
             // any scrollback. With `scroll_top == 0`, full-screen scrolling is unchanged and we
             // save only when the region includes the screen top (matching xterm).
-            if self.scrollback_len > 0 && self.scroll_top == 0 {
-                self.scrollback.push_back(removed);
-                while self.scrollback.len() > self.scrollback_len {
-                    self.scrollback.pop_front();
-                }
-                if self.scrollback_offset > 0 {
-                    self.scrollback_offset =
-                        self.scrollback.len().min(self.scrollback_offset + 1);
+            //
+            // Either way, a row leaving the top of the screen drops every
+            // retained line by one combined index, so the evicted-row
+            // counter advances: by the capacity pop when the scrollback is
+            // full, or by one for the row itself when the scrollback has
+            // zero capacity and the row is discarded outright.
+            if self.scroll_top == 0 {
+                if self.scrollback_len > 0 {
+                    self.scrollback.push_back(removed);
+                    while self.scrollback.len() > self.scrollback_len {
+                        self.scrollback.pop_front();
+                        self.scrollback_evicted_rows =
+                            self.scrollback_evicted_rows.saturating_add(1);
+                    }
+                    if self.scrollback_offset > 0 {
+                        self.scrollback_offset = self
+                            .scrollback
+                            .len()
+                            .min(self.scrollback_offset + 1);
+                    }
+                } else {
+                    self.scrollback_evicted_rows =
+                        self.scrollback_evicted_rows.saturating_add(1);
                 }
             }
         }
@@ -1122,9 +1188,12 @@ impl Grid {
         for _ in 0..count {
             self.rows.remove(usize::from(self.scroll_bottom));
             self.rows
-                .insert(usize::from(self.scroll_top), self.new_row());
+                .insert(usize::from(self.scroll_top), self.new_shared_row());
             // self.scroll_bottom is maintained to always be a valid row
-            self.rows[usize::from(self.scroll_bottom)].wrap(false);
+            SharedRow::make_mut(
+                &mut self.rows[usize::from(self.scroll_bottom)],
+            )
+            .wrap(false);
         }
     }
 
@@ -1305,8 +1374,8 @@ impl Grid {
 /// (oldest first) followed by the visible rows. Used while rebuilding the grid
 /// during reflow.
 fn grid_row_at<'a>(
-    sb_rows: &'a std::collections::VecDeque<crate::row::Row>,
-    vis_rows: &'a [crate::row::Row],
+    sb_rows: &'a std::collections::VecDeque<SharedRow>,
+    vis_rows: &'a [SharedRow],
     g: usize,
 ) -> &'a crate::row::Row {
     if g < sb_rows.len() {

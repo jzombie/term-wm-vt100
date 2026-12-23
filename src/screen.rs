@@ -177,6 +177,33 @@ impl Screen {
         self.grid().scrollback()
     }
 
+    /// Returns the total number of rows dropped from the front of the
+    /// combined scrollback-plus-visible-rows space since this screen was
+    /// created. This counts capacity evictions (a full scrollback dropping
+    /// its oldest row to make room for a newly scrolled-off row), rows
+    /// scrolled off the top and discarded when the scrollback capacity is
+    /// zero, and rows removed by
+    /// [`clear_scrollback`](Self::clear_scrollback). It does not count
+    /// rows dropped by a resize reflow rebuild, because rewrapping changes
+    /// row counts throughout the buffer. Embedders that keep positions as
+    /// indexes into the combined scrollback-plus-visible-rows space can
+    /// subtract the change in this counter to keep those positions pointing
+    /// at the same lines after new output arrives.
+    ///
+    /// The counter is per grid: the primary grid and the alternate screen
+    /// grid each keep their own counter, and this returns the counter of
+    /// the currently active grid. The value is therefore monotonic only
+    /// within a single screen mode and switches counters when the
+    /// alternate screen is entered or left. Embedders must pair the
+    /// counter with [`alternate_screen`](Self::alternate_screen) and,
+    /// when the mode changes, reset their baseline (and any stored
+    /// positions, which refer to the other grid's content) instead of
+    /// subtracting across the switch.
+    #[must_use]
+    pub fn scrollback_evicted_rows(&self) -> u64 {
+        self.grid().scrollback_evicted_rows()
+    }
+
     /// Returns the text contents of the terminal.
     ///
     /// This will not include any formatting information, and will be in plain
@@ -2126,6 +2153,128 @@ mod tests {
         assert_eq!(
             screen.visible_row(1).unwrap().get(0).unwrap().contents(),
             "C"
+        );
+    }
+
+    /// The evicted-row counter stays at zero while the scrollback is not
+    /// full, then counts one per row dropped from the front once capacity
+    /// evictions start. Retained lines keep their identity in the combined
+    /// scrollback-plus-rows space minus this counter.
+    #[test]
+    fn scrollback_evicted_rows_counts_capacity_evictions() {
+        let mut parser = Parser::new(3, 10, 5);
+        parser.process(b"LINE00\r\nLINE01\r\nLINE02\r\n");
+        assert_eq!(parser.screen().scrollback_evicted_rows(), 0);
+
+        // Scrollback fills at LINE04 (5 rows held by capacity 5 plus the
+        // 3-row viewport), so LINE05 and later evict one row each.
+        parser.process(
+            b"LINE03\r\nLINE04\r\nLINE05\r\nLINE06\r\nLINE07\r\nLINE08\r\nLINE09\r\n",
+        );
+        assert_eq!(parser.screen().scrollback_evicted_rows(), 3);
+
+        parser.process(b"LINE10\r\nLINE11\r\n");
+        assert_eq!(parser.screen().scrollback_evicted_rows(), 5);
+    }
+
+    /// With zero scrollback capacity, rows scrolled off the top are
+    /// discarded instead of stored, but they still drop every retained
+    /// visible line by one combined index, so the counter advances by one
+    /// per scrolled-off row.
+    #[test]
+    fn scrollback_evicted_rows_counts_zero_capacity_drops() {
+        let mut parser = Parser::new(3, 10, 0);
+        parser.process(b"LINE00\r\nLINE01\r\n");
+        assert_eq!(parser.screen().scrollback_evicted_rows(), 0);
+
+        parser.process(b"LINE02\r\n");
+        assert_eq!(parser.screen().scrollback_evicted_rows(), 1);
+
+        parser.process(b"LINE03\r\nLINE04\r\n");
+        assert_eq!(parser.screen().scrollback_evicted_rows(), 3);
+    }
+
+    /// Each grid keeps its own evicted-row counter, so entering the
+    /// alternate screen switches the reported counter to the alternate
+    /// grid's (starting at zero) and leaving restores the primary grid's
+    /// count unchanged. The value is monotonic only within one screen
+    /// mode; embedders must not subtract across a mode switch.
+    #[test]
+    fn scrollback_evicted_rows_counts_are_per_grid() {
+        let mut parser = Parser::new(3, 10, 5);
+        parser.process(
+            b"LINE00\r\nLINE01\r\nLINE02\r\nLINE03\r\nLINE04\r\nLINE05\r\nLINE06\r\nLINE07\r\nLINE08\r\nLINE09\r\n",
+        );
+        assert_eq!(parser.screen().scrollback_evicted_rows(), 3);
+        assert!(!parser.screen().alternate_screen());
+
+        parser.process(b"\x1b[?1049h");
+        assert!(parser.screen().alternate_screen());
+        assert_eq!(parser.screen().scrollback_evicted_rows(), 0);
+
+        parser.process(b"\x1b[?1049l");
+        assert!(!parser.screen().alternate_screen());
+        assert_eq!(parser.screen().scrollback_evicted_rows(), 3);
+    }
+
+    /// `clear_scrollback` counts every row it removes, because visible
+    /// rows shift to the front of the combined space by that amount.
+    #[test]
+    fn scrollback_evicted_rows_counts_clear_scrollback() {
+        let mut parser = Parser::new(3, 10, 5);
+        parser.process(
+            b"LINE00\r\nLINE01\r\nLINE02\r\nLINE03\r\nLINE04\r\nLINE05\r\nLINE06\r\nLINE07\r\nLINE08\r\nLINE09\r\n",
+        );
+        assert_eq!(parser.screen().scrollback_evicted_rows(), 3);
+
+        parser.screen_mut().clear_scrollback();
+        // 3 capacity evictions plus the 5 retained scrollback rows.
+        assert_eq!(parser.screen().scrollback_evicted_rows(), 8);
+    }
+
+    /// Cloning a screen shares row allocations instead of copying cells,
+    /// and a later write to a shared row copies only that row
+    /// (copy-on-write), leaving the snapshot untouched.
+    #[test]
+    fn cloned_screen_shares_rows_until_write_copies_on_write() {
+        let mut parser = Parser::new(3, 10, 100);
+        parser.process(b"ABC\r\nDEF");
+        let snapshot = parser.screen().clone();
+
+        let shared_before = std::ptr::eq(
+            snapshot.visible_row(0).unwrap(),
+            parser.screen().visible_row(0).unwrap(),
+        );
+        assert!(shared_before, "screen clone must share row allocations");
+
+        parser.process(b"\x1b[HXYZ");
+        assert_eq!(
+            snapshot.visible_row(0).unwrap().get(0).unwrap().contents(),
+            "A",
+            "snapshot row must keep its pre-write contents"
+        );
+        assert_eq!(
+            parser
+                .screen()
+                .visible_row(0)
+                .unwrap()
+                .get(0)
+                .unwrap()
+                .contents(),
+            "X"
+        );
+        let shared_after = std::ptr::eq(
+            snapshot.visible_row(0).unwrap(),
+            parser.screen().visible_row(0).unwrap(),
+        );
+        assert!(!shared_after, "writing a shared row must copy it on write");
+        let untouched_shared = std::ptr::eq(
+            snapshot.visible_row(1).unwrap(),
+            parser.screen().visible_row(1).unwrap(),
+        );
+        assert!(
+            untouched_shared,
+            "rows the write never touched must stay shared"
         );
     }
 
