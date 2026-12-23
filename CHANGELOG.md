@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.18.1-patch.2] - 2026-12-23
+
+### Added
+
+* `Screen::scrollback_evicted_rows()` returns the total number of rows
+  dropped from the front of the scrollback (capacity evictions plus
+  `clear_scrollback` removals), so embedders can shift stored combined
+  scrollback indexes to keep pointing at the same lines while output
+  streams (#422 in term-wm).
+* Grid rows are now held behind `Arc` with copy-on-write writes, so
+  cloning a `Screen` (as embedders do per frame) shares row allocations
+  instead of copying every scrollback cell.
+
 ## [0.18.1-patch.1] - 2026-12-22
 
 ### Added
