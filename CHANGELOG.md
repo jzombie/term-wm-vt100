@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.18.1-patch.2] - 2026-12-23
 
 ### Added
 
